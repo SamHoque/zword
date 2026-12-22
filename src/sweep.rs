@@ -15027,7 +15027,16 @@ user-definitions
             &mut |_| {},
         )?;
         assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        // An export of a finished sweep admits each container once, not
+        // once or more for every row.
+        let containers =
+            fs::read_dir(batch_pack::directory(&fixture.root, &fixture.binary_id)?)?.count();
+        batch_pack::ADMISSIONS.with(|admissions| admissions.set(0));
         assert_eq!(export()?, plan.candidate_count);
+        assert_eq!(
+            batch_pack::ADMISSIONS.with(std::cell::Cell::get),
+            containers
+        );
         let archive = fs::read_to_string(&output)?;
         let rows = archive.lines().collect::<Vec<_>>();
         assert_eq!(rows.len(), plan.candidate_count);

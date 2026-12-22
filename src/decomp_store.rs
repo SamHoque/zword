@@ -1891,6 +1891,26 @@ pub(crate) fn visit_pseudocode_lines(
     visit_verified_lines(storage, &manifest, artifact_id, graph_artifact_id, visit)
 }
 
+/// [`visit_pseudocode_lines`] for a pack that [`batch_pack::OrderedPacks`]
+/// found.
+pub(crate) fn visit_located_lines(
+    root: &Path,
+    located: &batch_pack::Located,
+    binary_id: &str,
+    address: u64,
+    artifact_id: &str,
+    graph_artifact_id: Option<&str>,
+    visit: impl FnMut(&str) -> Result<()>,
+) -> Result<SavedDecompilation> {
+    crate::store::trust::require(root, artifact_id, "decompilation")?;
+    let (storage, manifest, found) = open_batch_manifest(located, binary_id, address, true)?;
+    ensure!(
+        found == artifact_id,
+        "batch container manifest failed SHA-256 verification"
+    );
+    visit_verified_lines(storage, &manifest, artifact_id, graph_artifact_id, visit)
+}
+
 pub(crate) fn visit_capsule_lines(
     located: &batch_pack::Located,
     binary_id: &str,

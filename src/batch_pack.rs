@@ -66,7 +66,7 @@
 //! published only after that directory sync returns.
 
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1640,15 +1640,7 @@ impl ContainerIndex {
             .and_then(|name| name.to_str())
             .and_then(ContainerName::parse)
             .context("invalid batch container name")?;
-        let metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("opening batch container {}", path.display()))?;
-        ensure!(
-            metadata.is_file() && !crate::store::is_redirect(&metadata),
-            "batch container is not a regular file"
-        );
-        let mut file = File::open(path)
-            .with_context(|| format!("opening batch container {}", path.display()))?;
-        admit_cached_container(path, &file)?;
+        let mut file = open_container(path)?;
         let length = file.metadata()?.len();
         Self::load_reader(path, name, &mut file, length)
     }
@@ -1879,7 +1871,8 @@ impl ContainerIndex {
         }
     }
 
-    /// Use the canonical container codec for bytes pinned in a capsule.
+    /// Use the canonical container codec for bytes held in memory: those
+    /// pinned in a capsule, or a container [`OrderedPacks`] read whole.
     pub(crate) fn locate_capsule_entries(
         path: &Path,
         bytes: &[u8],
@@ -2273,7 +2266,29 @@ fn local_root_for_container(path: &Path) -> Option<&Path> {
     (directory(root, binary_id).ok()?.as_path() == packs).then_some(root)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Containers this thread admitted.
+    pub(crate) static ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Open a container that is a regular file, and admit it.
+fn open_container(path: &Path) -> Result<File> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("opening batch container {}", path.display()))?;
+    ensure!(
+        metadata.is_file() && !crate::store::is_redirect(&metadata),
+        "batch container is not a regular file"
+    );
+    let file =
+        File::open(path).with_context(|| format!("opening batch container {}", path.display()))?;
+    admit_cached_container(path, &file)?;
+    Ok(file)
+}
+
 fn admit_cached_container(path: &Path, opened: &File) -> Result<()> {
+    #[cfg(test)]
+    ADMISSIONS.with(|admissions| admissions.set(admissions.get() + 1));
     if let Some(root) = local_root_for_container(path) {
         crate::store::trust::admit_local_cached_file(root, path, opened)?;
     }
@@ -2844,6 +2859,77 @@ pub(crate) fn find(
             }
             None => Ok(found),
         };
+    }
+}
+
+/// The largest container [`OrderedPacks`] holds in memory. A sweep writes far
+/// smaller ones; [`find`] reads a larger one from its file.
+const MAX_HELD_CONTAINER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The semantic packs of a binary for a caller that reads them in ascending
+/// address order, as a whole export does.
+///
+/// [`find`] opens and admits a container again for every lookup and every
+/// reader. On Windows an admission checks the access lists of the file and
+/// its parents, which costs far more than reading one function. Here each
+/// container is opened, admitted and verified once, when the walk reaches
+/// its range, and read from those bytes until the walk has passed it.
+pub(crate) struct OrderedPacks {
+    directory: PathBuf,
+    /// The containers the walk has not reached, by first address.
+    ahead: std::iter::Peekable<std::vec::IntoIter<ContainerName>>,
+    held: BTreeMap<u64, Vec<Located>>,
+}
+
+impl OrderedPacks {
+    pub(crate) fn open(directory: PathBuf) -> Result<Self> {
+        let containers = list(&directory, true)?.containers.clone();
+        Ok(Self {
+            directory,
+            ahead: containers.into_iter().peekable(),
+            held: BTreeMap::new(),
+        })
+    }
+
+    /// The pack `artifact_id` names at `address`, which is above that of
+    /// every earlier call. `None` leaves the row to [`find`], which also
+    /// reports a damaged container: the walk holds no such pack.
+    pub(crate) fn take(&mut self, address: u64, artifact_id: &str) -> Option<Located> {
+        while let Some(name) = self.ahead.next_if(|name| name.first <= address) {
+            if name.last < address {
+                continue;
+            }
+            let path = self.directory.join(&name.file_name);
+            for (kind, located) in Self::read(&path).unwrap_or_default() {
+                if kind == Kind::Semantic {
+                    self.held
+                        .entry(located.address())
+                        .or_default()
+                        .push(located);
+                }
+            }
+        }
+        while let Some(entry) = self.held.first_entry()
+            && *entry.key() < address
+        {
+            entry.remove();
+        }
+        self.held
+            .remove(&address)?
+            .into_iter()
+            .find(|located| located.artifact_id().is_ok_and(|id| id == artifact_id))
+    }
+
+    fn read(path: &Path) -> Result<Vec<(Kind, Located)>> {
+        let file = open_container(path)?;
+        ensure!(
+            file.metadata()?.len() <= MAX_HELD_CONTAINER_BYTES,
+            "batch container is too large to hold"
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_HELD_CONTAINER_BYTES)
+            .read_to_end(&mut bytes)?;
+        ContainerIndex::locate_capsule_entries(path, &bytes)
     }
 }
 
@@ -3518,6 +3604,81 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(entries(&directory).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn ordered_packs_admit_each_container_once_and_leave_the_rest_to_find() {
+        let scratch = Scratch::new("ordered");
+        let mut samples = samples();
+        // The second container's range overlaps the first one's, and both
+        // hold a semantic pack at 0x2000.
+        let later = vec![
+            (
+                0x2000,
+                Kind::Semantic,
+                b"{\"other\":2}".to_vec(),
+                text(SEGMENT_BYTES + 9),
+            ),
+            (0x4000, Kind::Semantic, b"{\"s\":4}".to_vec(), text(70)),
+        ];
+        publish(&scratch.0, &samples);
+        let second = publish(&scratch.0, &later);
+        samples.extend(later);
+        samples.retain(|(_, kind, ..)| *kind == Kind::Semantic);
+        samples.sort_by_key(|(address, ..)| *address);
+        let directory = directory(&scratch.0, BINARY).unwrap();
+        let walk = |samples: &[Sample]| -> Vec<bool> {
+            let mut packs = OrderedPacks::open(directory.clone()).unwrap();
+            samples
+                .iter()
+                .map(|(address, _, manifest, payload)| {
+                    let Some(located) = packs.take(*address, &sha256_hex(manifest)) else {
+                        return false;
+                    };
+                    let (stored, mut reader) = located.open(1 << 20, true).unwrap();
+                    let mut whole = Vec::new();
+                    reader.read_to_end(&mut whole).unwrap();
+                    assert!(&stored == manifest && &whole == payload);
+                    true
+                })
+                .collect()
+        };
+
+        // One pin of the two at 0x2000 at a time: an address is read once.
+        for skipped in [1, 2] {
+            let mut rows = samples.clone();
+            rows.remove(skipped);
+            ADMISSIONS.with(|admissions| admissions.set(0));
+            assert_eq!(walk(&rows), [true; 4]);
+            assert_eq!(ADMISSIONS.with(std::cell::Cell::get), 2);
+        }
+
+        // A pin no container holds, and an address past every container.
+        let mut packs = OrderedPacks::open(directory.clone()).unwrap();
+        assert!(packs.take(0x2000, &"0".repeat(64)).is_none());
+        assert!(packs.take(0x5000, &"0".repeat(64)).is_none());
+
+        // A damaged container is not held, and the pinned lookup of its
+        // rows says why. The other container is still read.
+        let mut bytes = fs::read(&second).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&second, bytes).unwrap();
+        clear_caches();
+        let rows: Vec<Sample> = samples
+            .iter()
+            .filter(|(_, _, manifest, _)| manifest != b"{\"s\":2}")
+            .cloned()
+            .collect();
+        assert_eq!(walk(&rows), [true, false, true, false]);
+        assert!(
+            find(
+                &directory,
+                0x4000,
+                Kind::Semantic,
+                Some(&sha256_hex(b"{\"s\":4}"))
+            )
+            .is_err()
+        );
     }
 
     /// Column, raw size, and file offset of every stored segment, and the

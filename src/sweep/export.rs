@@ -15,10 +15,10 @@ use super::{
     open_sweep_page_manifest, read_plan_record, read_sweep_entries, sealed_body, sweep_results,
     sync_directory, temporary_path,
 };
-use crate::batch_pack::{ExportPackDigest, RetainedPack};
+use crate::batch_pack::{self, ExportPackDigest, Located, OrderedPacks, RetainedPack};
 use crate::capsule::BoundedArchive;
 use crate::decomp_store::SavedDecompilation;
-use crate::decomp_store::visit_pseudocode_lines;
+use crate::decomp_store::{visit_located_lines, visit_pseudocode_lines};
 use crate::decompile::{Coverage, DecompilationStatus, SourceLine};
 use crate::discovery::DiscoveryStatus;
 
@@ -532,7 +532,7 @@ impl ExportSink {
         let Self::File(file) = self else {
             anyhow::bail!("retained export requires buffered text");
         };
-        write_row(file.writer(), root, binary_id, result)
+        write_row(file.writer(), root, binary_id, result, None)
     }
 
     fn write_pending(&mut self, encoded: &[u8]) -> std::io::Result<()> {
@@ -1106,6 +1106,7 @@ fn write_sweep(
         .has_batch_results()
         .then(|| sweep_results::scan_for_store(root, &results, count))
         .transpose()?;
+    let mut packs = OrderedPacks::open(batch_pack::directory(root, binary_id)?)?;
     let mut previous = None;
     for offset in (0..count).step_by(MAX_SWEEP_PAGE_ENTRIES) {
         let end = (offset + MAX_SWEEP_PAGE_ENTRIES).min(count);
@@ -1127,7 +1128,15 @@ fn write_sweep(
             let result = entry
                 .result
                 .with_context(|| format!("sweep result at {address:#x} is still pending"))?;
-            write_row(writer, root, binary_id, &result)
+            // A function's own files come before the containers, as in every
+            // pinned read.
+            let own_files = crate::store::function_dir(root, binary_id, address)?;
+            let located = result
+                .decompilation_artifact_id
+                .as_deref()
+                .filter(|_| path_absent(&own_files))
+                .and_then(|pin| packs.take(address, pin));
+            write_row(writer, root, binary_id, &result, located.as_ref())
                 .with_context(|| format!("exporting candidate {address:#x}"))?;
         }
     }
@@ -1190,16 +1199,12 @@ fn write_row(
     root: &Path,
     binary_id: &str,
     result: &SweepResult,
+    located: Option<&Located>,
 ) -> Result<()> {
-    write_verified_row(writer, result, |pin, visit| {
-        visit_pseudocode_lines(
-            root,
-            binary_id,
-            result.address,
-            pin,
-            result.graph_artifact_id.as_deref(),
-            visit,
-        )
+    let (address, graph) = (result.address, result.graph_artifact_id.as_deref());
+    write_verified_row(writer, result, |pin, visit| match located {
+        Some(located) => visit_located_lines(root, located, binary_id, address, pin, graph, visit),
+        None => visit_pseudocode_lines(root, binary_id, address, pin, graph, visit),
     })
 }
 
@@ -1207,7 +1212,7 @@ pub(crate) fn write_capsule_row(
     writer: &mut impl Write,
     binary_id: &str,
     result: &SweepResult,
-    located: Option<&crate::batch_pack::Located>,
+    located: Option<&Located>,
 ) -> Result<()> {
     write_verified_row(writer, result, |pin, visit| {
         crate::decomp_store::visit_capsule_lines(
