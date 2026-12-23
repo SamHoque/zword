@@ -2659,9 +2659,8 @@ impl AnalysisProfile {
             | Self::PreUnguardedTables
             | Self::PeAnySizeDirectory => PeUnwindRule::ANY_SIZE,
             Self::PrePeTolerantDirectory | Self::PreUnoptimizedDispatch => PeUnwindRule {
-                cookie_loops: false,
-                in_code: true,
                 any_size: image.pe_x64_large_exception_directory(),
+                ..PeUnwindRule::from(true)
             },
             Self::PrePeAnySizeDirectory => PeUnwindRule::from(true),
             _ => PeUnwindRule::from(false),
@@ -3336,6 +3335,10 @@ fn analyze_whole_function(
     // shifted tables of `dispatch_forms`.
     let pe_noreturn_closure =
         matches!(profile, AnalysisProfile::Current) && settles_pe_noreturn_closure(image);
+    // Only `Current` itself reads the continuations of every FH3 catch
+    // (`PeUnwindRule::fh3_catches`). Sweeps v139 and v144 keep the graphs
+    // they were made with.
+    let fh3_catches = matches!(profile, AnalysisProfile::Current) && !legacy_shifted_immediates;
     let profile = match profile {
         AnalysisProfile::PreUnoptimizedDispatch | AnalysisProfile::PreShiftedDispatch => {
             AnalysisProfile::Current
@@ -3378,6 +3381,7 @@ fn analyze_whole_function(
     // other rule of `Current`.
     let unwind_in_code = PeUnwindRule {
         cookie_loops,
+        fh3_catches,
         ..profile.pe_unwind_rule(image)
     };
     // Only `Current` settles calls that do not return over the direct-call
