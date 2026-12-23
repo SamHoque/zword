@@ -4732,6 +4732,9 @@ struct DecompileOneCallRequest {
     pdb: Option<bool>,
     /// Load the ELF's own DWARF first (default true); false also skips pdb.
     debug_info: Option<bool>,
+    /// Show x86 float arithmetic as C operators.
+    #[serde(default)]
+    readable_floats: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -5790,6 +5793,7 @@ impl Zword {
             .map(|bytes| bytes as usize);
         let reply_offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let typed = arguments["types"].as_bool().unwrap_or(true);
+        let readable_floats = arguments["readable_floats"] == true;
         // decompile finds and loads a PE's PDB first (pdb false skips it).
         let debug_info = (tool == "decompile").then(|| arguments["debug_info"] != false);
         let pdb = debug_info.map(|load| load && arguments["pdb"] != false);
@@ -6041,6 +6045,9 @@ impl Zword {
                     } else {
                         shape_answer(value)
                     };
+                    if readable_floats {
+                        zword::readable_floats::apply(session, &mut value);
+                    }
                     if value.is_object() {
                         onecall::explain_partial(session, &mut value);
                     }
@@ -11796,6 +11803,9 @@ impl Zword {
         }
         if request.debug_info == Some(false) {
             arguments["debug_info"] = json!(false);
+        }
+        if request.readable_floats {
+            arguments["readable_floats"] = json!(true);
         }
         let memo = if request.entry {
             "image_entry".to_owned()
@@ -22451,6 +22461,7 @@ mod tests {
             types: None,
             pdb: None,
             debug_info: None,
+            readable_floats: false,
         })
     }
 
@@ -25576,8 +25587,9 @@ mod tests {
         // instructions_at and read_decompilation: 36,645. The debug_info
         // opt-out of decompile (embedded DWARF loads by default) added 126
         // (32,007 to 32,133). The name_sources option of list_functions
-        // added 122 (32,255).
-        assert!(bytes <= 32_255, "compact catalog grew to {bytes} bytes");
+        // added 122 (32,255), the readable_floats option of decompile
+        // 111 (32,366).
+        assert!(bytes <= 32_366, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
